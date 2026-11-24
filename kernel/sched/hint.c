@@ -32,8 +32,7 @@ static_assert(offsetof(struct sched_hint, dep_role) == 12);
 static_assert(offsetof(struct sched_hint, atomic_magic) == 16);
 static_assert(offsetof(struct sched_hint, unshared_magic) == 24);
 static_assert(offsetof(struct sched_hint, dep_magic) == 32);
-static_assert(offsetof(struct sched_hint, local_memory_magic) == 40);
-static_assert(offsetof(struct sched_hint, global_memory_magic) == 48);
+static_assert(offsetof(struct sched_hint, memory_magic) == 40);
 
 /*
  * dep_role is a bitmask; the scheduler may test the individual
@@ -42,6 +41,7 @@ static_assert(offsetof(struct sched_hint, global_memory_magic) == 48);
  */
 static_assert(SCHED_DEP_BOTH ==
 	      (SCHED_DEP_PRODUCER | SCHED_DEP_CONSUMER));
+static_assert(!(SCHED_DEP_GLOBAL & SCHED_DEP_BOTH));
 
 /*
  * A segment's VMA spans nr_pages << PAGE_SHIFT bytes, capped at
