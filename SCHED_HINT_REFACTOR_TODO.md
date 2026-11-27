@@ -75,18 +75,38 @@ SCHED_MEMORY_GLOBAL      = 1U << 2
 - `runnable` 注册，`quiescent` 按保存的 scope/key 释放；
 - leader 在 `runnable` 写 provisional CPU，必要时可修正。
 
-### 0.6 放置顺序
+### 0.6 放置与负载均衡模型
+
+采用 `scx_flash` 的两级 DSQ 契约；tag 负责给出 preferred CPU / ideal mask：
 
 ```text
-compute_dense 给 cpumask
-  -> memory_dense 给目标 LLC
-  -> atomic_dense 在 LLC 内选核 / SMT
-  -> 普通 idle selection 兜底
+preferred CPU（tag 偏好，可以是忙的）
+  compose: tag_cpumask = p->cpus_ptr
+           ∩ compute half
+           ∩ memory ideal
+           ∩ atomic core/SMT
+  if empty -> 冲突：清 mask，按普通任务走
+  else     -> 在 mask 内选 idle -> not-busy -> 任意 anchor
+
+队列决策（统一）:
+  target_cpu = preferred >= 0 ? preferred : prev_cpu
+  target_node = cpu_node(target_cpu)
+  idle          -> direct dispatch
+  !is_cpu_busy  -> cpu_to_dsq(preferred)
+  busy          -> node_to_dsq(target_node)
+
+node DSQ 消费:
+  扫描第一个满足 p->cpus_ptr 且（无 tag mask 或命中 tag_cpumask）的任务
+  找不到 -> move_to_local() 兜底
 ```
 
-- `WRITE_HEAVY`：SMT sibling 优先，退而同 LLC 不同物理核；
-- `READ_MOSTLY`：同 LLC 不同物理核，避免 SMT；
-- v1 不让 READ_MOSTLY 主动跨 LLC。
+- `tag_cpumask` 表达 **ideal CPU 集合**；acceptable 层由 DSQ scope 承担：
+  - 当前 `node_to_dsq`：acceptable ≈ node；
+  - 后续换成 LLC DSQ 后：acceptable = LLC。
+- priority 只有 cpu DSQ → node DSQ 两级。
+- 任务 affinity 不变；`ops.set_cpumask` 只用于刷新调度器缓存的 domain。
+- `WRITE_HEAVY`：ideal = leader core/SMT；`READ_MOSTLY`：ideal = 同 LLC 不同物理核；
+  v1 不让 READ_MOSTLY 主动跨 LLC。
 
 ---
 
@@ -127,62 +147,65 @@ compute_dense 给 cpumask
 
 ---
 
-## 2. 阶段 B：Userspace memory API（local exact + direct global id）
+## 2. 阶段 B：Userspace memory API（local exact + direct global id）（已完成 2026-11-24）
 
 ### 2.1 local
 
-- [ ] 删除 4-lane MinHash helper。
-- [ ] `struct sched_tag_memory` 简化为：
+- [x] 删除 4-lane MinHash helper。
+- [x] `struct sched_tag_memory` 简化为：
   ```c
   struct sched_tag_memory {
       uint64_t magic;
       uint8_t  state;
   };
   ```
-- [ ] 新增：
+- [x] 新增：
   ```c
   struct sched_tag_memory
   sched_tag_enter_memory(uint8_t state);
 
   void sched_tag_add_memory(const void *addr);
-  void sched_tag_add_memory_id(uint64_t id); /* 可选 */
+  void sched_tag_add_memory_id(uint64_t id);
   void sched_tag_leave_memory(struct sched_tag_memory *t);
   ```
-- [ ] `add_memory()` 使用 `addr >> 12` + process salt，XOR 到 magic。
-- [ ] `state == NONE` 时清 magic。
+- [x] `add_memory()` 使用 `addr >> 12` + process salt，XOR 到 magic。
+- [x] `state == NONE` 时清 magic。
+- [x] global region 里 `add_memory()` / `add_memory_id()` 直接忽略。
 
 ### 2.2 global
 
-- [ ] 新增：
+- [x] 新增独立入口：
   ```c
-  struct sched_tag_memory
-  sched_tag_enter_memory_global(uint8_t state, uint64_t gid);
+  sched_tag_enter_memory_id(state, id);
+  sched_tag_enter_atomic_id(id);
+  sched_tag_enter_unshared_id(id);
+  sched_tag_enter_dep_id(id, role);
   ```
-- [ ] gid 是完整 64-bit identity；`enter_memory_global()` 负责设置
-      `SCHED_MEMORY_GLOBAL`。
-- [ ] 暂时保留一个 userspace helper：
-  ```c
-  uint64_t sched_tag_gid_user(uint64_t id); /* 先用于测试 */
-  ```
-  或直接让调用方提供 gid。
+- [x] local/global 互斥，scope 在 enter 时确定。
+- [x] id 是完整 64-bit identity；`enter_*_id()` 设置对应
+      `SCHED_*_GLOBAL` 位。
+- [x] `add_memory()` / `add_atomic()` 在 global state 下拒绝 local key；
+      `add_memory_id()` / `add_atomic_id()` 在 global state 下 XOR 多个 id。
+- [x] 临时 gid helper 保留为 `sched_tag_global_id(dev, ino)`，
+      等阶段 G 再换成内核 prctl。
 
 ### 2.3 sched_tag_set 兼容入口
 
-- [ ] 由于只剩一个 magic，重新确定 3/4 参数形式：
-  - 3 参数指针 → local 单页；
-  - 3 参数整数 → global gid；
-  - 4 参数形式是否删除，待定。
-- [ ] `MEMORY_DENSE` 的 2 参数 setter 清空 magic。
-- [ ] 其他 tag 行为不变。
+- [x] 4 参数形式删除（local/global 已互斥，一个 magic 足够）。
+- [x] 3 参数指针 → local key。
+- [x] 3 参数整数 → global id。
+- [x] `MEMORY_DENSE` 的 2 参数 setter 清空 magic。
+- [x] 其他 tag 的 local/global 行为统一。
 
 ### 2.4 测试 / 文档
 
-- [ ] local XOR 顺序无关；
-- [ ] 重复 add 会抵消（文档要求 dedup）；
-- [ ] global scope 在 state / task_ctx 中正确保存和恢复；
-- [ ] enter/leave 嵌套恢复；
-- [ ] `sched_tag_set` local/global 两种 3 参数路径；
-- [ ] README 更新，不再提 MinHash。
+- [x] local XOR 顺序无关；
+- [x] 重复 add 会抵消（文档要求 dedup）；
+- [x] global scope 在 state 中正确保存和恢复；
+- [x] enter/leave 嵌套恢复；
+- [x] atomic / unshared / dep 的 global entry 和 local add 拒绝；
+- [x] `sched_tag_set` 指针/local 与整数/global 两条路径；
+- [x] README 更新，不再提 MinHash 和两个 memory magic。
 
 ---
 
@@ -192,99 +215,231 @@ compute_dense 给 cpumask
 
 ### 3.1 task_ctx
 
-- [ ] 增加：
+- [x] 增加（实现时收敛为单个 key，local/global 共用）：
   ```c
-  u8  memory_scope;  /* local / global */
-  u64 memory_magic;
-  u64 memory_mm;     /* local 清理用 */
+  struct memory_key {
+      u64 mm;     /* global: 0; local: task->mm */
+      u64 magic;
+  };
+  struct task_ctx {
+      ...
+      struct memory_key memory_key;
+  };
   ```
+- [x] `memory_key.magic == 0` 表示当前没有持有引用。
+- [x] 不保存单独的 scope 字段：`mm == 0` 即 global，避免 scope 和 key 不一致。
 
 ### 3.2 maps
 
-- [ ] global：
-  - `memory_global_leader`：key = magic，value = leader_cpu；
-  - `memory_global_refcount`：key = magic，value = count。
-- [ ] local：
-  - `memory_local_leader`：key = `{ mm, magic }`；
-  - `memory_local_refcount`：key = `{ mm, magic }`。
+- [x] 统一使用 `{ mm, magic }` 作为 key，local/global 共用：
+  - `memory_leader_cpu`：value = leader_cpu；
+  - `memory_refcount`：value = runnable task count。
+- [x] `mm == 0` 对应 global 命名空间；local key 不会跨 mm 误匹配。
+- [x] 最后一个 runnable 任务 release 时同时删除 leader 和 refcount。
 
 ### 3.3 生命周期
 
-- [ ] `runnable`：
-  - [ ] 读取 `memory_dense`（含 scope）/ `memory_magic`；
-  - [ ] 如果旧 key 和新 key 不同，先释放旧 key；
-  - [ ] 新 key 非 0 时注册，provisional leader 用
+- [x] `runnable`：
+  - [x] 从 `memory_dense`（含 `SCHED_MEMORY_GLOBAL`）/ `memory_magic` 构造 key；
+  - [x] 如果旧 key 和新 key 不同，先释放旧 key；
+  - [x] 新 key 非 0 时注册，provisional leader 用
         `scx_bpf_task_cpu(p)`；
-  - [ ] 保存 scope + magic + mm 到 tctx。
-- [ ] `quiescent`：
-  - [ ] 按 tctx 保存的 scope/magic/mm 释放，不读当前 hint；
-  - [ ] 清 tctx。
-- [ ] magic 清空或变化时不能漏释放。
-- [ ] 任务 exit 路径如果不会走 quiescent，后续考虑 TTL / 额外清理。
+  - [x] 保存 key 到 tctx。
+- [x] `quiescent`：
+  - [x] 按 tctx 保存的 key 释放，不读当前 hint；
+  - [x] 放在 `SCX_DEQ_SLEEP` 早退之前，和 atomic 一致；
+  - [x] 释放后清 tctx。
+- [x] magic 清空或变化时不会漏释放。
+- [x] 已确认 exit 会走 `quiescent`（`try_to_block_task()` →
+      `block_task()` → `dequeue_task_scx()`），因此暂不在 `exit_task`
+      里额外做 refcount--；如果以后出现异常卸载路径的泄漏再补兜底。
+- [x] 注意：`do_exit()` 在最终 schedule 之前就调用
+      `sched_hint_exit_task()` 清掉 `sched_hint_kaddr`，所以 exit 时
+      只能依赖 tctx 里的 key，不能重新读 hint。
 
 验收：
 
-- [ ] hint 在运行中变化不会泄漏 leader/refcount；
-- [ ] 同一 magic 的任务能查到同一个 leader；
-- [ ] local key 不会跨 mm 误匹配。
+- [ ] hint 在运行中变化不会泄漏 leader/refcount（待运行验证）；
+- [ ] 同一 magic 的任务能查到同一个 leader（待运行验证）；
+- [x] local key 不会跨 mm 误匹配（key 里带 mm）。
 
 ---
 
-## 4. 阶段 D：scx_labeled 的 memory 选核
+## 4. 阶段 D：统一放置与负载均衡
 
-### 4.1 global
+### 4.0 设计
 
-- [ ] 查 `memory_global_leader`，得到目标 LLC。
-- [ ] 在目标 LLC 内选 CPU：
-  - `WRITE_HEAVY`：优先 leader 的 SMT sibling；
-  - 不行则同 LLC 其他物理核；
-  - `READ_MOSTLY`：同 LLC 不同物理核，避开 SMT。
-- [ ] leader 不存在时正常选核，并成为新 leader。
+```text
+tag 只负责 preferred CPU / ideal mask
+队列决策统一走 cpu DSQ / node DSQ 两级
+node DSQ 消费时按 tctx->tag_cpumask 做 ideal 过滤
+```
 
-### 4.2 local
+约束：
 
-- [ ] 查 `{ mm, magic }` 的 leader。
-- [ ] 放置规则和 global 一致，但只在同 mm 内匹配。
+- DSQ 集合固定为 per-CPU + per-node；vtime 顺序只在这两级内生效。
+- compute 的 INT/SIMD half 只作为 placement 偏好，不单独建 overflow DSQ。
+- 不为 memory 设置每 LLC 任务上限；memory 的目标是 anchor 到共享 LLC。
+- tag 不修改任务 affinity，也不决定 DSQ 类型。
 
-### 4.3 和 compute / atomic 的顺序
+### 4.1 统一 enqueue 结构
 
-- [ ] 重构现有 `pick_compute_dense_cpu()` / `pick_atomic_dense_smt()`：
-  - compute 不再直接返回 CPU，而是给出允许的 cpumask；
-  - memory 在这个 mask 内给目标 LLC；
-  - atomic 在 LLC 内选 leader/sibling；
-  - 最后普通 idle selection。
-- [ ] `select_cpu` 和 `enqueue` 两条路径都要覆盖。
-- [ ] `is_idle` 语义保持清楚：不能为了 memory 强行塞进忙 CPU。
+`select_cpu` 和 `enqueue` 共用同一条决策：
 
-### 4.4 负载均衡
+```text
+preferred = pick_preferred_cpu(p, tctx, prev_cpu, &is_idle)
+  build tag_cpumask = p->cpus_ptr
+                      ∩ compute ideal
+                      ∩ memory ideal
+                      ∩ atomic ideal
+  empty -> -1（冲突：清 mask、nr_tag_conflict++、按普通任务走）
+  else  -> mask 内选 idle -> not-busy -> 任意 anchor
 
-- [ ] leader 只作软锚点。
-- [ ] 目标 LLC 没有空闲物理核时 spill 到同 node 其他 LLC。
-- [ ] 每 LLC memory 任务数 cap（待定比例）。
-- [ ] 计数：
-  - `memory_spill`
-  - `memory_imbalance`
-  - 可选 `memory_atomic_conflict`
+target_cpu  = preferred >= 0 ? preferred : prev_cpu
+target_node = cpu_node(target_cpu)
+
+if (is_idle && can_direct_dispatch(preferred))
+    direct dispatch
+else if (!task_running && can_enqueue_to_cpu(p, preferred))
+    cpu_to_dsq(preferred)
+else
+    node_to_dsq(target_node)
+```
+
+- [ ] 同一份 `tag_cpumask` 同时服务 preferred 选择和 dispatch eligibility；
+      per-tag 函数只产出 ideal mask，不直接返回 CPU。
+- [ ] `preferred` 可以是忙 CPU；`is_idle` 必须准确，忙 CPU 不能 direct dispatch。
+- [ ] `target_node` 必须由 preferred / tag 目标 CPU 计算，不能用 `prev_cpu` 的 node；
+      否则 compute+memory 的 fallback 会落到错误的 node DSQ。
+- [ ] `task_slice()`、`task_update_domain()`、`kick_idle_cpu()` 也应以 target CPU 为基准。
+- [ ] remote wakeup 没有走 `select_cpu` 的，由 `enqueue` 覆盖同一逻辑。
+- [ ] DSQ 创建和 dispatch 消费只涉及 per-CPU / per-node；compute 的 overflow
+      统一走 node DSQ。
+- [ ] compute 只保留 “preferred half” 的放置偏好。
+- [ ] atomic 的 leader/sibling 只作为 preferred CPU；忙时走统一 cpu/node 决策，
+      不直接插入 `SCX_DSQ_LOCAL_ON`。
+- [ ] 所有 tag 共享同一条队列决策；DSQ 选择只由 “是否饱和” 决定。
+
+### 4.2 per-task ideal mask
+
+- [ ] `task_ctx` 增加：
+  ```c
+  struct bpf_cpumask __kptr *tag_cpumask;
+  u8 has_tag_mask;
+  ```
+- [ ] `init_task` 里分配（第 4 个 bpf_cpumask，前三个是 cpumask/l2/l3）。
+- [ ] mask 表达 **ideal CPU 集合**；acceptable 由 DSQ scope 承担。
+- [ ] 同一份 mask 同时用于 preferred CPU 选择和 dispatch eligibility。
+- [ ] per-tag 函数拆成 mask 产出函数；CPU 选择只在组合 mask 上做一次。
+- [ ] 计算时机：`runnable` 之后 / `enqueue` 之前；`select_cpu` 可以临时计算。
+- [ ] 计算方式：
+  ```text
+  mask = p->cpus_ptr
+  memory WRITE_HEAVY: mask &= leader_core_mask（LLC 兜底由 DSQ scope 承担）
+  memory READ_MOSTLY: mask &= leader_llc_mask，再减去 leader_core
+  atomic: mask &= leader_core_mask
+  compute: mask &= half_mask
+  if empty: has_tag_mask = false; nr_tag_conflict++
+  ```
+- [ ] untagged 任务：`has_tag_mask = false`，不付 mask 测试成本。
+- [ ] `set_cpumask` 回调里重新求交；如果交集为空，清掉 `has_tag_mask`，
+      避免任务在 node DSQ 里永远不匹配。
+- [ ] ideal 粒度：
+  - `WRITE_HEAVY`：leader core / SMT sibling；
+  - `READ_MOSTLY`：同 LLC 去掉 leader core（不同物理核）；
+  - atomic：leader core / SMT；
+  - compute：INT/SIMD half。
+
+### 4.3 dispatch：ideal 扫描 + move_to_local 兜底
+
+- [ ] `node_to_dsq(node)` 的消费改成：
+  1. `bpf_for_each(scx_dsq, p, node_to_dsq(node), 0)` 扫 DSQ；
+  2. 找第一个同时满足 `p->cpus_ptr` 和 `tctx->tag_cpumask` 的任务；
+  3. `scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
+     SCX_DSQ_LOCAL_ON | cpu, 0)`；
+  4. 找不到就 `scx_bpf_dsq_move_to_local(node_to_dsq(node))` 兜底。
+- [ ] 需要 `bpf_rcu_read_lock()`；读别的任务 tctx 可能需要
+      `bpf_task_acquire()` / `bpf_task_from_pid()` 的 verifier workaround。
+- [ ] move 前必须检查 `p->cpus_ptr`，避免 `SCX_DSQ_LOCAL_ON` 的 enforce 报错。
+- [ ] mask 只保留 ideal 一层；acceptable 由 DSQ scope 承担：
+  - 当前 node DSQ：acceptable ≈ node；
+  - 未来 LLC DSQ：acceptable = LLC。
+- [ ] 兜底 `move_to_local()` 可能拿走 head 上“别的 CPU 的 ideal 任务”，
+      这是 best-effort 的固有代价；如果以后不可接受，再做第二轮扫描或严格 idle。
+- [ ] enqueue 到 node DSQ 后，优先 kick `tag_cpumask` 内的空闲 CPU，
+      不要只 kick 任意 idle CPU。
+
+### 4.4 边界
+
+- DSQ 只有 per-CPU + per-node 两级。
+- 负载均衡只发生在 wakeup / slice 边界，运行中不迁移。
+- tag 只影响 placement 和 dispatch eligibility，不修改 affinity。
+- tag mask 只有 ideal 一层；acceptable 由 DSQ scope 承担。
+- 冲突统一按“无 tag 约束”处理：清 mask、按普通任务放置，不按 tag 类型特判。
+- 不设置每 LLC memory 任务上限。
+- 不使用 per-tag DSQ。
+
+### 4.5 计数
+
+- [x] `nr_tag_scan_len`：每次 dispatch 扫了多少个候选（累计）。
+- [x] `nr_tag_ideal_hits`：命中 ideal mask 并移动的次数。
+- [x] `nr_tag_fallbacks`：扫描没找到 ideal 任务、走 `move_to_local` 的次数。
+- [x] `nr_tag_scan_exceeded`：扫描达到 `TAG_SCAN_MAX` 的次数。
+- [ ] `nr_memory_spill`：memory 任务最终落在 leader LLC 之外。
+- [x] `nr_tag_conflict`：所有活动 tag mask 求交为空、退化为无约束的次数。
+- [ ] `nr_atomic_busy_insert`：atomic 直接插入忙 CPU 的次数；目标为 0。
+
+### 4.6 实施顺序
+
+- [x] D1：DSQ 只保留 per-CPU + per-node；compute 的 overflow 走 node DSQ，
+      INT/SIMD half 只作为 preferred 偏好。（代码完成，待运行验证）
+- [x] D2：抽出 preferred CPU + 统一 cpu/node enqueue；atomic 忙时进入
+      node DSQ，不直接插入 `SCX_DSQ_LOCAL_ON`；fallback 使用 target CPU 的
+      node。（代码完成，待运行验证；当前 `pick_preferred_cpu` 仍是
+      compute→atomic 的 first-match，D3 会改成组合 mask 选择）
+- [x] D3a：加入 `tag_cpumask`/`has_tag_mask`；compute/atomic 产出 ideal
+      mask 并与 `p->cpus_ptr` 求交；`pick_preferred_cpu` 改为从组合 mask
+      选 CPU；交集为空时清 mask + `nr_tag_conflict` 计数。
+      （代码完成，待运行验证）
+- [x] D3b：加入 `memory_dense_mask()`（WRITE_HEAVY = leader core，
+      READ_MOSTLY = leader LLC 去掉 leader core），并入同一组合。
+      （代码完成，待运行验证）
+- [x] D3c：dispatch 扫描 node DSQ，按 `tctx->tag_cpumask` 选任务，
+      找不到再 `move_to_local` 兜底；扫描上限 `TAG_SCAN_MAX`（当前 16）；
+      加 scan/hit/fallback/exceeded 计数。（代码完成，待运行验证）
+- [ ] D4：加计数器，跑 microbenchmark；根据 spill / scan 数据决定是否
+      引入 LLC DSQ。
+- [ ] D5（后续）：`node_to_dsq` → LLC DSQ，使 fallback 精确到 LLC，
+      实现 “ideal core + LLC 兜底”。
+
+### 4.7 验收
+
+- [ ] dispatch 只有 cpu DSQ → node DSQ 两级消费。
+- [ ] atomic 忙时只进入 node DSQ，不直接插入 `SCX_DSQ_LOCAL_ON`。
+- [ ] compute 饱和时进入 node DSQ；dispatch 不消费 type DSQ。
+- [ ] memory 在 ideal LLC 有容量时落到该 LLC；没有容量时由 node DSQ 兜底。
+- [ ] `tag_cpumask` 和 affinity 交集为空时不会卡死任务；冲突按普通任务放置。
+- [ ] 计数器能区分 ideal hit / fallback / spill / conflict。
 
 ---
 
-## 5. 阶段 E：memory / atomic 冲突
+## 5. 阶段 E：标签冲突
 
-- [ ] `WRITE_HEAVY`：memory LLC 优先；
-- [ ] `READ_MOSTLY`：atomic 优先；
-- [ ] atomic leader 不在目标 LLC：
-  - 如果 `atomic_refcount == 1`，允许重锚到 memory LLC；
-  - 否则保持 atomic leader，接受远程。
-- [ ] `memory_atomic_conflict` 计数，先观察频率。
+- 冲突定义：对所有活动 tag 的 mask 求交，结果为空。
+- 处理：清掉 tag mask（`has_tag_mask = false`），按普通任务放置；
+  不选 winner，不 re-anchor。
+- 单个 tag 也可能因为 leader / affinity 不可满足而为空，同样按冲突处理。
+- 计数：`nr_tag_conflict`（结果 mask 为空的次数）。
+- 后续如果数据表明冲突常见且某一侧明显更重要，再考虑文档化的优先级。
 
 ---
 
 ## 6. 阶段 F：unshared / dep 的 global 统一（后续）
 
-- [ ] 用统一 gid 语义替换任意 `_id`：
+- [ ] 用统一 id 语义替换任意 `_id`：
   ```c
-  sched_tag_enter_unshared_global(uint64_t gid);
-  sched_tag_enter_dep_global(uint64_t gid);
+  sched_tag_enter_unshared_id(uint64_t id);
+  sched_tag_enter_dep_id(uint64_t id, uint8_t role);
   ```
 - [ ] `_gid` 变体设置对应 `SCHED_*_GLOBAL` 位；local 变体清位。
 - [ ] scheduler 的 `task_ctx` 为每个 magic tag 保存 scope。
@@ -328,18 +483,34 @@ compute_dense 给 cpumask
 
 ---
 
-## 9. 明确不做
+## 9. 待优化 / 需要实验
+
+### 9.1 local magic 粒度
+
+- [ ] 实验比较 `addr >> 12`（4KiB）和 cacheline 粒度。
+- [ ] cacheline 粒度优先使用运行时实际 line size
+      （`sysconf(_SC_LEVEL1_DCACHE_LINESIZE)` / sysfs），而不是硬编码 128B。
+- [ ] 指标：错误共置、漏匹配、LLC miss、迁移次数、吞吐/延迟。
+- [ ] 记录 64B 和 128B cacheline 机器上的差异。
+
+---
+
+## 10. 明确不做
 
 - [ ] MinHash / Jaccard / 4-lane sketch；
 - [ ] lane map；
 - [ ] thread-group capped 遍历（除非后续验证 verifier 允许且确实需要）；
-- [ ] READ_MOSTLY 跨 LLC；
+- [ ] READ_MOSTLY 主动跨 LLC 分散（饱和时由 node DSQ 被动兜底）；
 - [ ] memory local 部分重叠匹配；
-- [ ] 基于 hint 暂停一侧任务。
+- [ ] 基于 hint 暂停一侧任务；
+- [ ] 每 LLC memory 任务数 cap；
+- [ ] per-tag DSQ；
+- [ ] 主动修改任务 affinity（`set_cpumask` 不是设置 affinity 的接口）；
+- [ ] 运行中主动迁移 / 周期性负载均衡。
 
 ---
 
-## 10. 文件索引
+## 11. 文件索引
 
 - Kernel UAPI：`include/uapi/linux/sched_hint.h`
 - Kernel hint：`kernel/sched/hint.c`
