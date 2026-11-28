@@ -267,6 +267,8 @@ node DSQ 消费:
 
 ## 4. 阶段 D：统一放置与负载均衡
 
+> 状态（2026-11-28）：D1–D3 代码完成，待运行验证；D4 进行中。
+
 ### 4.0 设计
 
 ```text
@@ -306,33 +308,33 @@ else
     node_to_dsq(target_node)
 ```
 
-- [ ] 同一份 `tag_cpumask` 同时服务 preferred 选择和 dispatch eligibility；
+- [x] 同一份 `tag_cpumask` 同时服务 preferred 选择和 dispatch eligibility；
       per-tag 函数只产出 ideal mask，不直接返回 CPU。
-- [ ] `preferred` 可以是忙 CPU；`is_idle` 必须准确，忙 CPU 不能 direct dispatch。
-- [ ] `target_node` 必须由 preferred / tag 目标 CPU 计算，不能用 `prev_cpu` 的 node；
+- [x] `preferred` 可以是忙 CPU；`is_idle` 必须准确，忙 CPU 不能 direct dispatch。
+- [x] `target_node` 必须由 preferred / tag 目标 CPU 计算，不能用 `prev_cpu` 的 node；
       否则 compute+memory 的 fallback 会落到错误的 node DSQ。
-- [ ] `task_slice()`、`task_update_domain()`、`kick_idle_cpu()` 也应以 target CPU 为基准。
-- [ ] remote wakeup 没有走 `select_cpu` 的，由 `enqueue` 覆盖同一逻辑。
-- [ ] DSQ 创建和 dispatch 消费只涉及 per-CPU / per-node；compute 的 overflow
+- [x] `task_slice()`、`task_update_domain()`、`kick_idle_cpu()` 也应以 target CPU 为基准。
+- [x] remote wakeup 没有走 `select_cpu` 的，由 `enqueue` 覆盖同一逻辑。
+- [x] DSQ 创建和 dispatch 消费只涉及 per-CPU / per-node；compute 的 overflow
       统一走 node DSQ。
-- [ ] compute 只保留 “preferred half” 的放置偏好。
-- [ ] atomic 的 leader/sibling 只作为 preferred CPU；忙时走统一 cpu/node 决策，
+- [x] compute 只保留 “preferred half” 的放置偏好。
+- [x] atomic 的 leader/sibling 只作为 preferred CPU；忙时走统一 cpu/node 决策，
       不直接插入 `SCX_DSQ_LOCAL_ON`。
-- [ ] 所有 tag 共享同一条队列决策；DSQ 选择只由 “是否饱和” 决定。
+- [x] 所有 tag 共享同一条队列决策；DSQ 选择只由 “是否饱和” 决定。
 
 ### 4.2 per-task ideal mask
 
-- [ ] `task_ctx` 增加：
+- [x] `task_ctx` 增加：
   ```c
   struct bpf_cpumask __kptr *tag_cpumask;
   u8 has_tag_mask;
   ```
-- [ ] `init_task` 里分配（第 4 个 bpf_cpumask，前三个是 cpumask/l2/l3）。
-- [ ] mask 表达 **ideal CPU 集合**；acceptable 由 DSQ scope 承担。
-- [ ] 同一份 mask 同时用于 preferred CPU 选择和 dispatch eligibility。
-- [ ] per-tag 函数拆成 mask 产出函数；CPU 选择只在组合 mask 上做一次。
-- [ ] 计算时机：`runnable` 之后 / `enqueue` 之前；`select_cpu` 可以临时计算。
-- [ ] 计算方式：
+- [x] `init_task` 里分配（第 4 个 bpf_cpumask，前三个是 cpumask/l2/l3）。
+- [x] mask 表达 **ideal CPU 集合**；acceptable 由 DSQ scope 承担。
+- [x] 同一份 mask 同时用于 preferred CPU 选择和 dispatch eligibility。
+- [x] per-tag 函数拆成 mask 产出函数；CPU 选择只在组合 mask 上做一次。
+- [x] 计算时机：`runnable` 之后 / `enqueue` 之前；`select_cpu` 可以临时计算。
+- [x] 计算方式：
   ```text
   mask = p->cpus_ptr
   memory WRITE_HEAVY: mask &= leader_core_mask（LLC 兜底由 DSQ scope 承担）
@@ -341,10 +343,10 @@ else
   compute: mask &= half_mask
   if empty: has_tag_mask = false; nr_tag_conflict++
   ```
-- [ ] untagged 任务：`has_tag_mask = false`，不付 mask 测试成本。
+- [x] untagged 任务：`has_tag_mask = false`，不付 mask 测试成本。
 - [ ] `set_cpumask` 回调里重新求交；如果交集为空，清掉 `has_tag_mask`，
       避免任务在 node DSQ 里永远不匹配。
-- [ ] ideal 粒度：
+- [x] ideal 粒度：
   - `WRITE_HEAVY`：leader core / SMT sibling；
   - `READ_MOSTLY`：同 LLC 去掉 leader core（不同物理核）；
   - atomic：leader core / SMT；
@@ -352,22 +354,24 @@ else
 
 ### 4.3 dispatch：ideal 扫描 + move_to_local 兜底
 
-- [ ] `node_to_dsq(node)` 的消费改成：
+- [x] `node_to_dsq(node)` 的消费改成：
   1. `bpf_for_each(scx_dsq, p, node_to_dsq(node), 0)` 扫 DSQ；
-  2. 找第一个同时满足 `p->cpus_ptr` 和 `tctx->tag_cpumask` 的任务；
+  2. 找第一个满足 `p->cpus_ptr` 且（untagged 或命中 `tag_cpumask`）的任务；
   3. `scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p,
      SCX_DSQ_LOCAL_ON | cpu, 0)`；
   4. 找不到就 `scx_bpf_dsq_move_to_local(node_to_dsq(node))` 兜底。
-- [ ] 需要 `bpf_rcu_read_lock()`；读别的任务 tctx 可能需要
-      `bpf_task_acquire()` / `bpf_task_from_pid()` 的 verifier workaround。
-- [ ] move 前必须检查 `p->cpus_ptr`，避免 `SCX_DSQ_LOCAL_ON` 的 enforce 报错。
-- [ ] mask 只保留 ideal 一层；acceptable 由 DSQ scope 承担：
+- [x] 需要 `bpf_rcu_read_lock()`；读别的任务 tctx 用
+      `bpf_task_from_pid()` 的 verifier workaround。
+- [x] move 前必须检查 `p->cpus_ptr`，避免 `SCX_DSQ_LOCAL_ON` 的 enforce 报错。
+- [x] mask 只保留 ideal 一层；acceptable 由 DSQ scope 承担：
   - 当前 node DSQ：acceptable ≈ node；
   - 未来 LLC DSQ：acceptable = LLC。
-- [ ] 兜底 `move_to_local()` 可能拿走 head 上“别的 CPU 的 ideal 任务”，
+- [x] 兜底 `move_to_local()` 可能拿走 head 上“别的 CPU 的 ideal 任务”，
       这是 best-effort 的固有代价；如果以后不可接受，再做第二轮扫描或严格 idle。
 - [ ] enqueue 到 node DSQ 后，优先 kick `tag_cpumask` 内的空闲 CPU，
-      不要只 kick 任意 idle CPU。
+      不要只 kick 任意 idle CPU。（当前是通过 target CPU 的 domain 间接做到）
+- [x] tagged 任务在 `tag_cpumask` 外的 CPU 上不要 `keep_running()`；
+      强制重新 enqueue，让 tag 重新选核。（代码完成，待运行验证）
 
 ### 4.4 边界
 
@@ -395,8 +399,7 @@ else
       INT/SIMD half 只作为 preferred 偏好。（代码完成，待运行验证）
 - [x] D2：抽出 preferred CPU + 统一 cpu/node enqueue；atomic 忙时进入
       node DSQ，不直接插入 `SCX_DSQ_LOCAL_ON`；fallback 使用 target CPU 的
-      node。（代码完成，待运行验证；当前 `pick_preferred_cpu` 仍是
-      compute→atomic 的 first-match，D3 会改成组合 mask 选择）
+      node。（代码完成，待运行验证；D3a 已把 first-match 替换为组合 mask）
 - [x] D3a：加入 `tag_cpumask`/`has_tag_mask`；compute/atomic 产出 ideal
       mask 并与 `p->cpus_ptr` 求交；`pick_preferred_cpu` 改为从组合 mask
       选 CPU；交集为空时清 mask + `nr_tag_conflict` 计数。
@@ -408,7 +411,8 @@ else
       找不到再 `move_to_local` 兜底；扫描上限 `TAG_SCAN_MAX`（当前 16）；
       加 scan/hit/fallback/exceeded 计数。（代码完成，待运行验证）
 - [ ] D4：加计数器，跑 microbenchmark；根据 spill / scan 数据决定是否
-      引入 LLC DSQ。
+      引入 LLC DSQ。（进行中：single-node / 1-LLC 上 n=2 约 2.2x，
+      n=4 约 +10%，n=6 进入噪声；多 node 待测）
 - [ ] D5（后续）：`node_to_dsq` → LLC DSQ，使 fallback 精确到 LLC，
       实现 “ideal core + LLC 兜底”。
 
@@ -493,6 +497,42 @@ else
 - [ ] 指标：错误共置、漏匹配、LLC miss、迁移次数、吞吐/延迟。
 - [ ] 记录 64B 和 128B cacheline 机器上的差异。
 
+### 9.2 WRITE_HEAVY 的 oversubscription / 堆积
+
+实测（当前机器：1 node / 1 LLC / 6 核 SMT2）：
+
+- 手动 pin 到 SMT siblings（`0,6`）：~120M ops/s；
+- pin 到不同物理核（`0,1` / `0,2`）：~55–87M；
+- tagged n=2：中位数 ~125M，约 2.2x；
+- tagged n=4：约 +10%；
+- tagged n=6：进入噪声范围。
+
+结论：
+
+- WRITE_HEAVY 的 ideal 只有 leader core 的 2 个 SMT 线程；
+- 超过 2 个 writer 后，其余任务只能退到同 LLC。单 LLC 机器上
+  “同 LLC”就是全部 CPU，已经没有额外 locality 可以保护；
+- 多 writer 时如果继续全部堆向 leader core/LLC/node，会放大
+  SMT/LLC 争用，收益递减甚至变差。
+
+未来优化点：
+
+- [ ] 对 WRITE_HEAVY 做 **saturation-aware 的软溢出**，而不是无差别 cap：
+  - 统计 per leader core / per LLC / per node 的 **runnable** writer 数；
+  - 超过阈值后 spill 到同 node 其他 LLC，再按 NUMA distance 跨 node；
+  - 阈值至少保证 leader core 的 2 个 SMT 位能配对，不要破坏 n=2 的收益；
+  - 睡眠任务不计数，避免 cap 被阻塞任务占满。
+- [ ] 增加 `nr_memory_spill` 计数，观察 n=2/4/6/更多 task 的 spill 比例。
+- [ ] 在“多 node + 每 node 单 LLC”的机器上重测 n>2，验证
+      “留在 leader node/LLC”的收益。
+
+实现经验（已修）：
+
+- [x] lvl-0 `smt_cpumask` 只包含 sibling，不包含 leader CPU；
+      core mask 必须显式 `{leader} ∪ smt_cpumask`。
+- [x] tagged 任务在 `tag_cpumask` 外的 CPU 上不能 `keep_running()`，
+      否则 slice 续期会让任务永远留在非理想 CPU 上。
+
 ---
 
 ## 10. 明确不做
@@ -503,7 +543,7 @@ else
 - [ ] READ_MOSTLY 主动跨 LLC 分散（饱和时由 node DSQ 被动兜底）；
 - [ ] memory local 部分重叠匹配；
 - [ ] 基于 hint 暂停一侧任务；
-- [ ] 每 LLC memory 任务数 cap；
+- [ ] 无差别的每 LLC memory 任务数 cap（WRITE_HEAVY 的过载/溢出策略见 9.2）；
 - [ ] per-tag DSQ；
 - [ ] 主动修改任务 affinity（`set_cpumask` 不是设置 affinity 的接口）；
 - [ ] 运行中主动迁移 / 周期性负载均衡。
