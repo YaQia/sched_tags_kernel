@@ -27,7 +27,7 @@
  *
  * Tags fall into two classes:
  *   - hardware resource : compute_dense, memory_dense, atomic_dense
- *   - software contract : unshared, dep_role
+ *   - software contract : unshared, handoff
  *
  * Some tags carry an opaque 64-bit magic key. Its encoding and comparison
  * rule are tag-specific; see the tag definitions below. Do not assume a
@@ -59,11 +59,11 @@ enum sched_hint_metadata {
  * branch-heavy), since they press on different execution units.
  */
 enum sched_hint_compute_dense {
-	SCHED_COMPUTE_NONE = 0,
-	SCHED_COMPUTE_INT = (1U << 0),   /* integer ALU */
-	SCHED_COMPUTE_FLOAT = (1U << 1), /* floating point */
-	SCHED_COMPUTE_SIMD = (1U << 2),  /* vector / SIMD */
-	SCHED_COMPUTE_CTRL = (1U << 3),  /* branch / control flow */
+	SCHED_HINT_COMPUTE_NONE = 0,
+	SCHED_HINT_COMPUTE_INT = (1U << 0),   /* integer ALU */
+	SCHED_HINT_COMPUTE_FLOAT = (1U << 1), /* floating point */
+	SCHED_HINT_COMPUTE_SIMD = (1U << 2),  /* vector / SIMD */
+	SCHED_HINT_COMPUTE_CTRL = (1U << 3),  /* branch / control flow */
 };
 
 /*
@@ -80,10 +80,10 @@ enum sched_hint_compute_dense {
  *               memory_magic is a process-local set hash.
  */
 enum sched_hint_memory_dense {
-	SCHED_MEMORY_NONE = 0,
-	SCHED_MEMORY_READ_MOSTLY = (1U << 0),
-	SCHED_MEMORY_WRITE_HEAVY = (1U << 1),
-	SCHED_MEMORY_GLOBAL = (1U << 2),
+	SCHED_HINT_MEMORY_NONE = 0,
+	SCHED_HINT_MEMORY_READ_MOSTLY = (1U << 0),
+	SCHED_HINT_MEMORY_WRITE_HEAVY = (1U << 1),
+	SCHED_HINT_MEMORY_GLOBAL = (1U << 2),
 };
 
 /*
@@ -99,12 +99,12 @@ enum sched_hint_memory_dense {
  * overlap to the normal scheduler; exact keys also keep the per-set lookup
  * O(1) instead of scanning every task that carries an atomic tag.
  *
- * SCHED_ATOMIC_GLOBAL marks atomic_magic as a cross-process identity.
+ * SCHED_HINT_ATOMIC_GLOBAL marks atomic_magic as a cross-process identity.
  */
 enum sched_hint_atomic_dense {
-	SCHED_ATOMIC_NONE = 0,
-	SCHED_ATOMIC_DENSE = (1U << 0),
-	SCHED_ATOMIC_GLOBAL = (1U << 1), /* cross-process set identity */
+	SCHED_HINT_ATOMIC_NONE = 0,
+	SCHED_HINT_ATOMIC_DENSE = (1U << 0),
+	SCHED_HINT_ATOMIC_GLOBAL = (1U << 1), /* cross-process set identity */
 };
 
 /*
@@ -114,30 +114,31 @@ enum sched_hint_atomic_dense {
 /*
  * unshared is active while this thread waits on or holds one exclusive
  * resource. unshared_magic is the exact key of that one lock.
- * SCHED_UNSHARED_GLOBAL marks unshared_magic as a cross-process identity.
+ * SCHED_HINT_UNSHARED_GLOBAL marks unshared_magic as a cross-process identity.
  */
 enum sched_hint_unshared {
-	SCHED_UNSHARED_NONE = 0,
-	SCHED_UNSHARED_HELD = (1U << 0),
-	SCHED_UNSHARED_GLOBAL = (1U << 1), /* cross-process lock identity */
+	SCHED_HINT_UNSHARED_NONE = 0,
+	SCHED_HINT_UNSHARED_HELD = (1U << 0),
+	SCHED_HINT_UNSHARED_GLOBAL = (1U << 1), /* cross-process lock identity */
 };
 
 /*
- * dep_role -- this thread's role in a producer/consumer dependency, paired
- * with dep_magic (the exact identity of the current producer/consumer handoff
- * object: pipe, queue, socket, channel, ring buffer, ...).
+ * handoff -- this thread is in a synchronous handoff with a peer through the
+ * object identified by handoff_magic (pipe, queue, socket, channel, ring
+ * buffer, futex, eventfd, ...). Both sides use the same magic; the wakeup
+ * event identifies the waker and the wakee. A peer blocked on the same magic
+ * is sufficient evidence of a handoff.
  *
- * It is a bitmask so a single bidirectional handoff object can be both ends at
- * once. Different handoff objects use nesting/sequence, not multiple bits: the
- * scheduler only sees the innermost current object.
- * SCHED_DEP_GLOBAL marks dep_magic as a cross-process identity.
+ * When one side is blocked, the scheduler may keep the pair on the same CPU,
+ * similar to a WF_SYNC wakeup, to avoid cross-CPU wakeup latency and keep the
+ * handoff object cache-hot.
+ *
+ * SCHED_HINT_HANDOFF_GLOBAL marks handoff_magic as a cross-process identity.
  */
-enum sched_hint_dep_role {
-	SCHED_DEP_NONE = 0,
-	SCHED_DEP_PRODUCER = (1U << 0),
-	SCHED_DEP_CONSUMER = (1U << 1),
-	SCHED_DEP_BOTH = SCHED_DEP_PRODUCER | SCHED_DEP_CONSUMER,
-	SCHED_DEP_GLOBAL = (1U << 2), /* cross-process handoff identity */
+enum sched_hint_handoff {
+	SCHED_HINT_HANDOFF_NONE = 0,
+	SCHED_HINT_HANDOFF_ACTIVE = (1U << 0),
+	SCHED_HINT_HANDOFF_GLOBAL = (1U << 1), /* cross-process identity */
 };
 
 /*
@@ -148,21 +149,21 @@ enum sched_hint_dep_role {
  *
  *   State bytes, grouped by class (non-zero = active; each is a bitmask):
  *     hardware resource
- *   [8]       compute_dense  SCHED_COMPUTE_xxx
- *   [9]       memory_dense   SCHED_MEMORY_xxx
- *   [10]      atomic_dense   SCHED_ATOMIC_xxx
+ *   [8]       compute_dense  SCHED_HINT_COMPUTE_xxx
+ *   [9]       memory_dense   SCHED_HINT_MEMORY_xxx
+ *   [10]      atomic_dense   SCHED_HINT_ATOMIC_xxx
  *     software contract
- *   [11]      unshared       SCHED_UNSHARED_xxx
- *   [12]      dep_role       SCHED_DEP_xxx
+ *   [11]      unshared       SCHED_HINT_UNSHARED_xxx
+ *   [12]      handoff        SCHED_HINT_HANDOFF_xxx
  *   [13..15]  reserved       (alignment padding; free for future state bytes)
  *
- *   The SCHED_*_GLOBAL bit in a state byte marks its magic as a cross-process
- *   identity; without it, the magic is process-local.
+ *   The SCHED_HINT_*_GLOBAL bit in a state byte marks its magic as a
+ *   cross-process identity; without it, the magic is process-local.
  *
  *   Magic words, mirroring the state-byte order:
  *   [16..23]  atomic_magic   exact identity of the current atomic-variable set
  *   [24..31]  unshared_magic exact key of the current lock
- *   [32..39]  dep_magic      exact key of the current handoff object
+ *   [32..39]  handoff_magic  exact key of the current handoff object
  *   [40..47]  memory_magic   exact memory identity or local set hash
  *
  *   Exact-key derivation is a userspace contract:
@@ -180,17 +181,17 @@ struct sched_hint {
 	__u32 version;
 
 	/* state bytes (8 bytes), grouped by class */
-	__u8 compute_dense; /* SCHED_COMPUTE_xxx */
-	__u8 memory_dense; /* SCHED_MEMORY_xxx */
-	__u8 atomic_dense; /* SCHED_ATOMIC_xxx */
-	__u8 unshared;     /* SCHED_UNSHARED_xxx */
-	__u8 dep_role;     /* SCHED_DEP_xxx */
+	__u8 compute_dense; /* SCHED_HINT_COMPUTE_xxx */
+	__u8 memory_dense; /* SCHED_HINT_MEMORY_xxx */
+	__u8 atomic_dense; /* SCHED_HINT_ATOMIC_xxx */
+	__u8 unshared;     /* SCHED_HINT_UNSHARED_xxx */
+	__u8 handoff;      /* SCHED_HINT_HANDOFF_xxx */
 	__u8 reserved[3];
 
 	/* magic words (32 bytes), mirroring state-byte order */
 	__u64 atomic_magic;
 	__u64 unshared_magic;
-	__u64 dep_magic;
+	__u64 handoff_magic;
 	__u64 memory_magic;
 
 	/* reserved for future tags (16 bytes) */

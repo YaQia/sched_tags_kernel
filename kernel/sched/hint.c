@@ -28,20 +28,18 @@ static_assert(offsetof(struct sched_hint, compute_dense) == 8);
 static_assert(offsetof(struct sched_hint, memory_dense) == 9);
 static_assert(offsetof(struct sched_hint, atomic_dense) == 10);
 static_assert(offsetof(struct sched_hint, unshared) == 11);
-static_assert(offsetof(struct sched_hint, dep_role) == 12);
+static_assert(offsetof(struct sched_hint, handoff) == 12);
 static_assert(offsetof(struct sched_hint, atomic_magic) == 16);
 static_assert(offsetof(struct sched_hint, unshared_magic) == 24);
-static_assert(offsetof(struct sched_hint, dep_magic) == 32);
+static_assert(offsetof(struct sched_hint, handoff_magic) == 32);
 static_assert(offsetof(struct sched_hint, memory_magic) == 40);
 
 /*
- * dep_role is a bitmask; the scheduler may test the individual
- * PRODUCER/CONSUMER bits. Keep the combined value pinned so a header edit
- * cannot silently change its meaning.
+ * handoff is a bitmask; the scheduler may test the ACTIVE bit. Keep the
+ * scope bit distinct so a header edit cannot silently make GLOBAL look
+ * like an active tag.
  */
-static_assert(SCHED_DEP_BOTH ==
-	      (SCHED_DEP_PRODUCER | SCHED_DEP_CONSUMER));
-static_assert(!(SCHED_DEP_GLOBAL & SCHED_DEP_BOTH));
+static_assert(!(SCHED_HINT_HANDOFF_GLOBAL & SCHED_HINT_HANDOFF_ACTIVE));
 
 /*
  * A segment's VMA spans nr_pages << PAGE_SHIFT bytes, capped at
@@ -66,7 +64,7 @@ enum sched_hint_compute_dense *__btf_sched_hint_compute_dense __maybe_unused;
 enum sched_hint_memory_dense *__btf_sched_hint_memory_dense __maybe_unused;
 enum sched_hint_atomic_dense *__btf_sched_hint_atomic_dense __maybe_unused;
 enum sched_hint_unshared *__btf_sched_hint_unshared __maybe_unused;
-enum sched_hint_dep_role *__btf_sched_hint_dep_role __maybe_unused;
+enum sched_hint_handoff *__btf_sched_hint_handoff __maybe_unused;
 
 /*
  * Special mapping
