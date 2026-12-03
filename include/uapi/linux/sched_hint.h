@@ -21,17 +21,17 @@
  * active at a hook. Short userspace-only regions may never be observed.
  * Hints are advisory and must not be used for correctness.
  *
- * ABI is NOT yet stable (prototype phase): the layout may change, but when it
- * does it changes HERE, in one place. Bump SCHED_HINT_VERSION on any change;
- * the kernel stamps magic/version into each slot when handing it out.
+ * ABI is NOT yet stable: the layout may change, but when it does it changes
+ * HERE, in one place. Bump SCHED_HINT_VERSION on any change; the kernel stamps
+ * magic/version into each slot when handing it out.
  *
  * Tags fall into two classes:
  *   - hardware resource : compute_dense, memory_dense, atomic_dense
  *   - software contract : unshared, handoff
  *
- * Some tags carry an opaque 64-bit magic key. Its encoding and comparison
- * rule are tag-specific; see the tag definitions below. Do not assume a
- * common meaning across tags.
+ * Some tags carry an 64-bit magic key. Its encoding and comparison rule are
+ * tag-specific; see the tag definitions below. Do not assume a common meaning
+ * across tags.
  *
  * Nesting is handled by userspace save/restore tokens; the scheduler only
  * sees the innermost current object.
@@ -76,14 +76,12 @@ enum sched_hint_compute_dense {
  *               bottleneck. Keep such tasks within one LLC, preferring
  *               same-core / SMT siblings before falling back to separate
  *               cores in the same LLC.
- * GLOBAL      : memory_magic is a cross-process object identity. Without it,
- *               memory_magic is a process-local set hash.
  */
 enum sched_hint_memory_dense {
 	SCHED_HINT_MEMORY_NONE = 0,
 	SCHED_HINT_MEMORY_READ_MOSTLY = (1U << 0),
 	SCHED_HINT_MEMORY_WRITE_HEAVY = (1U << 1),
-	SCHED_HINT_MEMORY_GLOBAL = (1U << 2),
+	SCHED_HINT_MEMORY_GLOBAL = (1U << 7),
 };
 
 /*
@@ -98,13 +96,11 @@ enum sched_hint_memory_dense {
  * The scheduler therefore acts only on exact set equality and leaves partial
  * overlap to the normal scheduler; exact keys also keep the per-set lookup
  * O(1) instead of scanning every task that carries an atomic tag.
- *
- * SCHED_HINT_ATOMIC_GLOBAL marks atomic_magic as a cross-process identity.
  */
 enum sched_hint_atomic_dense {
 	SCHED_HINT_ATOMIC_NONE = 0,
 	SCHED_HINT_ATOMIC_DENSE = (1U << 0),
-	SCHED_HINT_ATOMIC_GLOBAL = (1U << 1), /* cross-process set identity */
+	SCHED_HINT_ATOMIC_GLOBAL = (1U << 7),
 };
 
 /*
@@ -114,12 +110,18 @@ enum sched_hint_atomic_dense {
 /*
  * unshared is active while this thread waits on or holds one exclusive
  * resource. unshared_magic is the exact key of that one lock.
- * SCHED_HINT_UNSHARED_GLOBAL marks unshared_magic as a cross-process identity.
  */
 enum sched_hint_unshared {
 	SCHED_HINT_UNSHARED_NONE = 0,
+	/*
+	 * HELD and WAIT are mutually exclusive roles:
+	 *   HELD: the thread currently owns the exclusive resource;
+	 *   WAIT: the thread is trying to acquire it and may block.
+	 * A userspace setter must reject HELD | WAIT.
+	 */
 	SCHED_HINT_UNSHARED_HELD = (1U << 0),
-	SCHED_HINT_UNSHARED_GLOBAL = (1U << 1), /* cross-process lock identity */
+	SCHED_HINT_UNSHARED_WAIT = (1U << 1),
+	SCHED_HINT_UNSHARED_GLOBAL = (1U << 7),
 };
 
 /*
@@ -132,13 +134,11 @@ enum sched_hint_unshared {
  * When one side is blocked, the scheduler may keep the pair on the same CPU,
  * similar to a WF_SYNC wakeup, to avoid cross-CPU wakeup latency and keep the
  * handoff object cache-hot.
- *
- * SCHED_HINT_HANDOFF_GLOBAL marks handoff_magic as a cross-process identity.
  */
 enum sched_hint_handoff {
 	SCHED_HINT_HANDOFF_NONE = 0,
 	SCHED_HINT_HANDOFF_ACTIVE = (1U << 0),
-	SCHED_HINT_HANDOFF_GLOBAL = (1U << 1), /* cross-process identity */
+	SCHED_HINT_HANDOFF_GLOBAL = (1U << 7),
 };
 
 /*
@@ -157,21 +157,20 @@ enum sched_hint_handoff {
  *   [12]      handoff        SCHED_HINT_HANDOFF_xxx
  *   [13..15]  reserved       (alignment padding; free for future state bytes)
  *
- *   The SCHED_HINT_*_GLOBAL bit in a state byte marks its magic as a
+ *   The SCHED_HINT_*_GLOBAL bit (bit 7) in a state byte marks its magic as a
  *   cross-process identity; without it, the magic is process-local.
  *
  *   Magic words, mirroring the state-byte order:
- *   [16..23]  atomic_magic   exact identity of the current atomic-variable set
- *   [24..31]  unshared_magic exact key of the current lock
- *   [32..39]  handoff_magic  exact key of the current handoff object
- *   [40..47]  memory_magic   exact memory identity or local set hash
+ *   [16..23]  atomic_magic   identity of the current atomic-variable set
+ *   [24..31]  unshared_magic identity of the current lock
+ *   [32..39]  handoff_magic  identity of the current handoff object
+ *   [40..47]  memory_magic   identity of the current memory object set
  *
- *   Exact-key derivation is a userspace contract:
+ *   Identities are a userspace contract:
  *     pointer identity : key = hash64(ptr ^ per-process salt)
- *     static identity  : key = hash64(id)
+ *     static identity  : key = hash64(static id)
  *   Pointer keys are only meaningful inside one process; use static ids for
- *   cross-process objects. The scheduler only sees the hashed key, never a
- *   raw virtual address.
+ *   cross-process objects.
  *
  *   [48..63]  reserved       all further growth carves from here
  */
