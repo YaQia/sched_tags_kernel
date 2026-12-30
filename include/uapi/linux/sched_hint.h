@@ -167,10 +167,10 @@ enum sched_hint_handoff {
  *   [40..47]  memory_magic   identity of the current memory object set
  *
  *   Identities are a userspace contract:
- *     pointer identity : key = hash64(ptr ^ per-process salt)
+ *     pointer identity : key = hash64(ptr)
  *     static identity  : key = hash64(static id)
- *   Pointer keys are only meaningful inside one process; use static ids for
- *   cross-process objects.
+ *   Pointer keys are only meaningful inside one process; the scheduler scopes
+ *   them by the task's mm. Use static ids for cross-process objects.
  *
  *   [48..63]  reserved       all further growth carves from here
  */
